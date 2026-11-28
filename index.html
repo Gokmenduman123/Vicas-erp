@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>VICAS ERP</title>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+<style>
+:root{--bg:#f4f2ee;--card:#fff;--ink:#16161a;--mut:#6b6b73;--line:#dedbd4;--acc:#16161a;--accink:#f4f2ee;--bad:#b3261e}
+@media(prefers-color-scheme:dark){:root{--bg:#121214;--card:#1c1c20;--ink:#ece9e2;--mut:#9a9aa3;--line:#2e2e34;--acc:#ece9e2;--accink:#121214;--bad:#ff8a80}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.4 -apple-system,"Segoe UI",Roboto,sans-serif}
+.wrap{max-width:860px;margin:0 auto;padding:16px}
+header{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:12px}
+h1{margin:0;font-size:22px;letter-spacing:.2em}
+small,.mut{color:var(--mut);font-size:13px}
+small{display:block}
+nav{display:flex;gap:6px;overflow-x:auto;margin-bottom:14px}
+button,.chip{font:inherit;border:1px solid var(--line);background:var(--card);color:var(--ink);padding:9px 14px;border-radius:10px;cursor:pointer;white-space:nowrap}
+button.on,.chip.on,button.pri{background:var(--acc);color:var(--accink);border-color:var(--acc)}
+.chips{display:flex;gap:6px;margin:10px 0}
+.row{display:flex;justify-content:space-between;gap:10px;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px;margin-bottom:8px}
+.r{text-align:right}
+.sum{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px}
+.sum b{font-size:22px;display:block}
+.bad{color:var(--bad);font-size:13px;font-weight:600}
+form{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:14px}
+label{display:block;font-size:13px;color:var(--mut);margin:10px 0 4px}
+input,select,textarea{width:100%;font:inherit;padding:10px;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--ink)}
+.g2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+form button{margin-top:14px;width:100%}
+#msg{position:fixed;left:12px;right:12px;bottom:12px;padding:12px;border-radius:10px;background:var(--acc);color:var(--accink);display:none;z-index:9}
+#msg.err{background:var(--bad);color:#fff}
+h2{font-size:17px;margin:18px 0 8px}
+.mid{max-width:380px;margin:12vh auto 0}
+</style>
+</head>
+<body>
+<div class="wrap" id="app"></div>
+<div id="msg"></div>
+<script>
+// Supabase bağlantı bilgisi: boş bırakırsanız ilk açılışta cihazdan sorulur.
+const CFG = { url: "", key: "" };
+
+const KIND = {hammadde:"Hammadde",ambalaj:"Ambalaj",yari_mamul:"Yarı mamul",mamul:"Mamul",set:"Set"};
+const MT = {acilis:"Açılış stoku",satin_alma:"Satın alma",uretimde_tuketim:"Üretimde tüketim",uretimden_giris:"Üretimden giriş",dolum:"Dolum",paketleme:"Paketleme",satis:"Satış",iade:"İade",numune:"Numune",fire:"Fire",sayim_duzeltme:"Sayım/düzeltme",iptal:"İptal"};
+const S = {items:[],suppliers:[],moves:[],role:null,tab:"stok",filter:"hepsi",user:null};
+let sb;
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const fmt = (n, d = 2) => new Intl.NumberFormat("tr-TR", {maximumFractionDigits: d}).format(n);
+const money = n => new Intl.NumberFormat("tr-TR", {style:"currency",currency:"TRY",minimumFractionDigits:2,maximumFractionDigits:4}).format(n);
+const num = v => { v = String(v).trim(); if (v.includes(",")) v = v.replace(/\./g, "").replace(",", "."); return parseFloat(v); };
+function msg(t, err) { const m = $("#msg"); m.textContent = t; m.className = err ? "err" : ""; m.style.display = "block"; setTimeout(() => m.style.display = "none", 4500); }
+function qtyText(i, q = i.on_hand) {
+  q = Number(q);
+  if (i.base_unit === "g") return Math.abs(q) >= 1000 ? fmt(q / 1000, 3) + " kg" : fmt(q, 1) + " g";
+  return fmt(q, 0) + " adet";
+}
+const costText = i => i.base_unit === "g" ? money(i.avg_cost * 1000) + " / kg" : money(i.avg_cost) + " / adet";
+const crit = i => Number(i.min_stock) > 0 && Number(i.on_hand) <= Number(i.min_stock);
+const canBuy = () => ["yonetici","uretim","finans"].includes(S.role);
+const canCard = () => ["yonetici","uretim"].includes(S.role);
+
+function getCfg() {
+  try { const s = JSON.parse(localStorage.getItem("vicas_cfg") || "null"); if (s && s.url && s.key) return s; } catch (e) {}
+  return CFG.url && CFG.key ? CFG : null;
+}
+function setup() {
+  $("#app").innerHTML = `<div class="mid"><h1>VICAS ERP</h1><p class="mut">İlk kurulum: Supabase bağlantı bilgisi (Project URL ve anon/publishable anahtar).</p>
+  <form id="f"><label>Project URL</label><input name="u" placeholder="https://xxxx.supabase.co" required>
+  <label>Anon / publishable anahtar</label><input name="k" required><button class="pri">Kaydet</button></form></div>`;
+  $("#f").onsubmit = e => { e.preventDefault(); const d = new FormData(e.target);
+    try { localStorage.setItem("vicas_cfg", JSON.stringify({url: d.get("u").trim(), key: d.get("k").trim()})); } catch (x) {}
+    location.reload(); };
+}
+function login() {
+  $("#app").innerHTML = `<div class="mid"><h1>VICAS</h1><p class="mut">Make Your Mark.</p>
+  <form id="f"><label>E-posta</label><input name="e" type="email" required autocomplete="username">
+  <label>Şifre</label><input name="p" type="password" required autocomplete="current-password"><button class="pri">Giriş yap</button></form></div>`;
+  $("#f").onsubmit = async e => { e.preventDefault(); const d = new FormData(e.target);
+    const {error} = await sb.auth.signInWithPassword({email: d.get("e"), password: d.get("p")});
+    if (error) msg("Giriş başarısız: " + error.message, true); else start(); };
+}
+async function loadData() {
+  const [a, b] = await Promise.all([
+    sb.from("items").select("*").order("kind").order("code"),
+    sb.from("suppliers").select("*").order("name")]);
+  if (a.error) msg(a.error.message, true); else S.items = a.data.map(x => ({...x, on_hand: Number(x.on_hand), avg_cost: Number(x.avg_cost), min_stock: Number(x.min_stock)}));
+  if (b.error) msg(b.error.message, true); else S.suppliers = b.data;
+}
+async function start() {
+  const {data: {user}} = await sb.auth.getUser(); S.user = user;
+  const p = await sb.from("profiles").select("role").eq("id", user.id).maybeSingle();
+  S.role = p.data ? p.data.role : null;
+  await loadData(); go("stok");
+}
+async function go(tab) {
+  S.tab = tab;
+  if (tab === "hareket") {
+    const r = await sb.from("stock_movements").select("*, items(name,code,base_unit)").order("id", {ascending: false}).limit(100);
+    if (r.error) msg(r.error.message, true); else S.moves = r.data;
+  }
+  render();
+}
+function render() {
+  const tabs = [["stok","Stok"]]; if (canBuy()) tabs.push(["alis","Alış / Açılış"]); tabs.push(["hareket","Hareketler"]); if (canCard()) tabs.push(["kart","Kartlar"]);
+  const v = {stok: vStok, alis: vAlis, hareket: vHareket, kart: vKart}[S.tab]();
+  $("#app").innerHTML = `<header><h1>VICAS</h1><div class="r"><small>${esc(S.user.email)} · ${esc(S.role || "rol yok")}</small><button id="out" style="padding:4px 10px;font-size:13px">Çıkış</button></div></header>
+  <nav>${tabs.map(t => `<button class="${S.tab === t[0] ? "on" : ""}" data-t="${t[0]}">${t[1]}</button>`).join("")}</nav>${v}`;
+  document.querySelectorAll("nav button").forEach(b => b.onclick = () => go(b.dataset.t));
+  $("#out").onclick = async () => { await sb.auth.signOut(); login(); };
+  ({stok: bindStok, alis: bindAlis, kart: bindKart}[S.tab] || (() => {}))();
+}
+function vStok() {
+  const list = S.items.filter(i => i.active && (S.filter === "hepsi" || i.kind === S.filter));
+  const total = S.items.reduce((a, i) => a + i.on_hand * i.avg_cost, 0);
+  return `<div class="sum"><small>Toplam stok değeri</small><b>${money(total)}</b></div>
+  <div class="chips">${["hepsi","hammadde","ambalaj"].map(k => `<button class="chip ${S.filter === k ? "on" : ""}" data-f="${k}">${k === "hepsi" ? "Hepsi" : KIND[k]}</button>`).join("")}</div>
+  ${list.map(i => `<div class="row"><div><b>${esc(i.name)}</b><small>${esc(i.code)}</small></div><div class="r"><b>${qtyText(i)}</b><small>${costText(i)}</small>${crit(i) ? '<span class="bad">Kritik stok</span>' : ""}</div></div>`).join("") || '<p class="mut">Kart yok.</p>'}`;
+}
+function bindStok() { document.querySelectorAll("[data-f]").forEach(b => b.onclick = () => { S.filter = b.dataset.f; render(); }); }
+
+const opts = (arr, f) => arr.map(f).join("");
+function vAlis() {
+  const today = new Date().toISOString().slice(0, 10);
+  return `<form id="f"><label>Stok kartı</label><select name="item" required>${opts(S.items.filter(i => i.active), i => `<option value="${i.id}" data-u="${i.base_unit}">${esc(i.code)} · ${esc(i.name)}</option>`)}</select>
+  <div class="g2"><div><label>Miktar</label><input name="qty" inputmode="decimal" required></div><div><label>Birim</label><select name="unit" id="unit"></select></div></div>
+  <div class="g2"><div><label>Birim fiyat (KDV hariç)</label><input name="price" inputmode="decimal" required></div><div><label>Para birimi</label><select name="cur"><option>TRY</option><option>USD</option><option>EUR</option></select></div></div>
+  <div class="g2"><div><label>Döviz kuru (TL karşılığı)</label><input name="fx" inputmode="decimal" value="1"></div><div><label>KDV %</label><input name="vat" inputmode="decimal" value="20"></div></div>
+  <div class="g2"><div><label>Nakliye (TL)</label><input name="ship" inputmode="decimal" value="0"></div><div><label>Parti no</label><input name="batch"></div></div>
+  <div class="g2"><div><label>Tarih</label><input name="date" type="date" value="${today}"></div><div><label>Tedarikçi</label><select name="sup"><option value="">—</option>${opts(S.suppliers, s => `<option value="${s.id}">${esc(s.name)}</option>`)}</select></div></div>
+  <label><input type="checkbox" name="open" style="width:auto"> Bu bir açılış stoku</label>
+  <label>Not</label><input name="note"><button class="pri">Kaydet</button></form>`;
+}
+function bindAlis() {
+  const f = $("#f"); if (!f) return;
+  const setUnit = () => { const u = f.item.selectedOptions[0]?.dataset.u; $("#unit").innerHTML = u === "g" ? "<option>kg</option><option>g</option>" : "<option>adet</option>"; };
+  f.item.onchange = setUnit; setUnit();
+  f.onsubmit = async e => { e.preventDefault();
+    const q = num(f.qty.value), p = num(f.price.value), fx = num(f.fx.value), vat = num(f.vat.value), sh = num(f.ship.value);
+    if (!(q > 0) || isNaN(p) || !(fx > 0)) return msg("Miktar, fiyat ve kur sayı olmalı.", true);
+    const {error} = await sb.rpc("record_purchase", {p_item: f.item.value, p_qty: q, p_unit: f.unit.value, p_price: p, p_currency: f.cur.value, p_fx: fx, p_vat: isNaN(vat) ? 20 : vat, p_shipping: isNaN(sh) ? 0 : sh, p_batch: f.batch.value || null, p_supplier: f.sup.value || null, p_date: f.date.value, p_opening: f.open.checked, p_note: f.note.value || null});
+    if (error) return msg(error.message, true);
+    msg("Kaydedildi."); await loadData(); go("stok"); };
+}
+function vHareket() {
+  return S.moves.map(m => `<div class="row"><div><b>${esc(m.items ? m.items.name : "")}</b><small>${esc(MT[m.type] || m.type)} · ${new Date(m.moved_at).toLocaleString("tr-TR")}</small></div>
+  <div class="r"><b>${Number(m.quantity) > 0 ? "+" : "−"}${m.items ? qtyText(m.items, Math.abs(m.quantity)) : ""}</b><small>${m.items ? qtyText(m.items, m.qty_before) : ""} → ${m.items ? qtyText(m.items, m.qty_after) : ""}</small></div></div>`).join("") || '<p class="mut">Henüz hareket yok.</p>';
+}
+function vKart() {
+  return `<form id="fi"><b>Yeni stok kartı</b><label>Tür</label><select name="kind"><option value="hammadde">Hammadde</option><option value="ambalaj">Ambalaj</option></select>
+  <div class="g2"><div><label>Stok kodu</label><input name="code" required></div><div><label>Ad</label><input name="name" required></div></div>
+  <label>Minimum stok (hammaddede kg, ambalajda adet)</label><input name="min" inputmode="decimal" value="0">
+  <label>Tedarikçi</label><select name="sup"><option value="">—</option>${opts(S.suppliers, s => `<option value="${s.id}">${esc(s.name)}</option>`)}</select><button class="pri">Kart ekle</button></form>
+  <form id="fs"><b>Yeni tedarikçi</b><label>Ad</label><input name="name" required><label>Telefon</label><input name="phone"><button class="pri">Tedarikçi ekle</button></form>`;
+}
+function bindKart() {
+  $("#fi").onsubmit = async e => { e.preventDefault(); const f = e.target;
+    const unit = f.kind.value === "hammadde" ? "g" : "adet"; let min = num(f.min.value); if (isNaN(min)) min = 0; if (unit === "g") min *= 1000;
+    const {error} = await sb.from("items").insert({kind: f.kind.value, code: f.code.value.trim(), name: f.name.value.trim(), base_unit: unit, min_stock: min, supplier_id: f.sup.value || null});
+    if (error) return msg(error.message, true); msg("Kart eklendi."); await loadData(); render(); };
+  $("#fs").onsubmit = async e => { e.preventDefault(); const f = e.target;
+    const {error} = await sb.from("suppliers").insert({name: f.name.value.trim(), phone: f.phone.value || null});
+    if (error) return msg(error.message, true); msg("Tedarikçi eklendi."); await loadData(); render(); };
+}
+(async function init() {
+  const c = getCfg(); if (!c) return setup();
+  sb = supabase.createClient(c.url, c.key);
+  const {data: {session}} = await sb.auth.getSession();
+  session ? start() : login();
+})();
+</script>
+</body>
+</html>
